@@ -6,6 +6,9 @@ package otelhttp
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/felixge/httpsnoop"
@@ -16,6 +19,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/internal/request"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/internal/semconv"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/internal/x"
 )
 
 // middleware is an http middleware which wraps the next handler in a span.
@@ -82,7 +86,10 @@ func (h *middleware) configure(c *config) {
 	h.spanNameFormatter = c.SpanNameFormatter
 	h.publicEndpointFn = c.PublicEndpointFn
 	h.server = c.ServerName
-	h.semconv = semconv.NewHTTPServer(c.Meter)
+	h.semconv = semconv.NewHTTPServer(c.Meter, semconv.HTTPServerOptions{
+		RecordRequestBodySize:  x.OptInMetrics.Enabled("http.server.request.body.size"),
+		RecordResponseBodySize: x.OptInMetrics.Enabled("http.server.response.body.size"),
+	})
 	h.metricAttributesFn = c.MetricAttributesFn
 }
 
@@ -130,6 +137,9 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 	ctx, span := tracer.Start(ctx, h.spanNameFormatter(h.operation, r), opts...)
 	defer span.End()
 
+	// Track request body reads for the http.request.body.size span attribute
+	// and optional read events. This is independent of request body size
+	// metric opt-in.
 	// if request body is nil or NoBody, we don't want to mutate the body as it
 	// will affect the identity of it in an unforeseeable way because we assert
 	// ReadCloser fulfills a certain interface and it is indeed nil or NoBody.
@@ -206,6 +216,7 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 	}
 
 	rCtx := r.WithContext(ctx)
+	var routeUpdated bool
 	defer func() {
 		// Copy MultipartForm back to the original request so net/http can
 		// find and remove any temp files ParseMultipartForm created on the
@@ -215,18 +226,14 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		if rCtx.MultipartForm != nil {
 			r.MultipartForm = rCtx.MultipartForm
 		}
+		if !routeUpdated {
+			h.updateSpanRouteOnUnwind(span, route, r, rCtx)
+		}
 	}()
 	next.ServeHTTP(w, rCtx)
 
-	var capturedRoute string
-	if route != nil {
-		route.RLock()
-		capturedRoute = route.route
-		route.RUnlock()
-	}
-	if capturedRoute == "" && rCtx.Pattern != "" {
-		span.SetName(h.spanNameFormatter(h.operation, rCtx))
-	}
+	routeUpdated = true
+	capturedRoute := h.updateSpanRoute(span, route, r, rCtx)
 
 	statusCode := rww.StatusCode()
 	bytesWritten := rww.BytesWritten()
@@ -261,6 +268,113 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 			RequestDuration: time.Since(requestStartTime),
 		},
 	})
+}
+
+type spanNameUpdate struct {
+	name string
+	set  bool
+}
+
+func (h *middleware) formatSpanNameSafe(r *http.Request) (update spanNameUpdate) {
+	defer func() {
+		_ = recover()
+	}()
+	return spanNameUpdate{name: h.spanNameFormatter(h.operation, r), set: true}
+}
+
+func capturedRoute(route *routeContext) string {
+	if route == nil {
+		return ""
+	}
+	route.RLock()
+	captured := route.route
+	route.RUnlock()
+	return captured
+}
+
+func (h *middleware) updateSpanRouteOnUnwind(span trace.Span, route *routeContext, origReq, rCtx *http.Request) {
+	if capturedRoute(route) != "" || rCtx.Pattern == "" {
+		return
+	}
+	// Format outside route.Lock so a slow spanNameFormatter cannot block
+	// a concurrent RouteMiddleware, and recover any formatter panic so it
+	// does not replace the handler's original panic (e.g. http.ErrAbortHandler).
+	nameUpdate := h.formatSpanNameSafe(rCtx)
+	h.applySpanRoute(span, route, origReq, rCtx, nameUpdate)
+}
+
+func (h *middleware) updateSpanRoute(span trace.Span, route *routeContext, origReq, rCtx *http.Request) string {
+	if captured := capturedRoute(route); captured != "" || rCtx.Pattern == "" {
+		return captured
+	}
+	// Format outside route.Lock so a slow spanNameFormatter cannot block
+	// a concurrent RouteMiddleware.
+	nameUpdate := spanNameUpdate{name: h.spanNameFormatter(h.operation, rCtx), set: true}
+	return h.applySpanRoute(span, route, origReq, rCtx, nameUpdate)
+}
+
+func (h *middleware) applySpanRoute(span trace.Span, route *routeContext, origReq, rCtx *http.Request, nameUpdate spanNameUpdate) string {
+	var routeStr string
+	// RequestTraceAttrs already set http.route from origReq.Pattern before
+	// spanStartOptions; only update it when the normalized route changed during ServeHTTP.
+	if !isConnectRedirectPattern(rCtx) {
+		if candidate := semconv.HTTPRoute(rCtx.Pattern); candidate != "" && candidate != semconv.HTTPRoute(origReq.Pattern) {
+			routeStr = candidate
+		}
+	}
+
+	if route != nil {
+		route.Lock()
+		defer route.Unlock()
+		if route.route != "" {
+			// An inner RouteMiddleware recorded a route while we were formatting
+			// the outer pattern; preserve the inner route.
+			return route.route
+		}
+		if routeStr != "" {
+			route.route = routeStr
+		}
+	}
+
+	if nameUpdate.set {
+		span.SetName(nameUpdate.name)
+	}
+	if routeStr != "" && span.IsRecording() {
+		span.SetAttributes(h.semconv.Route(routeStr))
+	}
+	return routeStr
+}
+
+// isConnectRedirectPattern reports whether r.Pattern is the concrete redirect
+// destination path that http.ServeMux sets for an automatic CONNECT
+// trailing-slash redirect rather than a registered route template.
+func isConnectRedirectPattern(r *http.Request) bool {
+	if r.Method != http.MethodConnect || r.URL == nil {
+		return false
+	}
+	escaped := r.URL.EscapedPath()
+	if escaped == "" || strings.HasSuffix(escaped, "/") {
+		return false
+	}
+	// Go 1.27 and later use the unescaped request path with a trailing slash.
+	redirectPath, err := url.PathUnescape(escaped + "/")
+	if err != nil {
+		redirectPath = escaped + "/"
+	}
+	if r.Pattern == redirectPath {
+		return true
+	}
+	// Go 1.26 and earlier clean the request path (removing dot segments and
+	// repeated slashes) before appending the trailing slash. This also matches
+	// a method-less literal subtree pattern (such as "/a/b/") serving a
+	// non-canonical path (such as "/a/b/."); omitting http.route for that
+	// request is preferred over exporting a concrete path.
+	cleaned := path.Clean("/" + r.URL.Path)
+	// path.Clean removes the trailing slash except for root; put it back.
+	if strings.HasSuffix(r.URL.Path, "/") && cleaned != "/" {
+		cleaned += "/"
+	}
+	return r.Pattern == cleaned+"/"
 }
 
 func (h *middleware) metricAttributesFromRequest(r *http.Request) []attribute.KeyValue {

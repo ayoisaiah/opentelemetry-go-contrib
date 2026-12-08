@@ -41,17 +41,32 @@ type HTTPServer struct {
 	requestBodySizeHistogram  httpconv.ServerRequestBodySize
 	responseBodySizeHistogram httpconv.ServerResponseBodySize
 	requestDurationHistogram  httpconv.ServerRequestDuration
+	recordRequestSize         bool
+	recordResponseSize        bool
 }
 
-func NewHTTPServer(meter metric.Meter) HTTPServer {
-	server := HTTPServer{}
+// HTTPServerOptions configures optional HTTP server metric behavior.
+type HTTPServerOptions struct {
+	RecordRequestBodySize  bool
+	RecordResponseBodySize bool
+}
+
+func NewHTTPServer(meter metric.Meter, opts HTTPServerOptions) HTTPServer {
+	server := HTTPServer{
+		recordRequestSize:  opts.RecordRequestBodySize,
+		recordResponseSize: opts.RecordResponseBodySize,
+	}
 
 	var err error
-	server.requestBodySizeHistogram, err = httpconv.NewServerRequestBodySize(meter)
-	handleErr(err)
+	if opts.RecordRequestBodySize {
+		server.requestBodySizeHistogram, err = httpconv.NewServerRequestBodySize(meter)
+		handleErr(err)
+	}
 
-	server.responseBodySizeHistogram, err = httpconv.NewServerResponseBodySize(meter)
-	handleErr(err)
+	if opts.RecordResponseBodySize {
+		server.responseBodySizeHistogram, err = httpconv.NewServerResponseBodySize(meter)
+		handleErr(err)
+	}
 
 	server.requestDurationHistogram, err = httpconv.NewServerRequestDuration(
 		meter,
@@ -61,6 +76,7 @@ func NewHTTPServer(meter metric.Meter) HTTPServer {
 		),
 	)
 	handleErr(err)
+
 	return server
 }
 
@@ -160,7 +176,7 @@ func (n HTTPServer) RequestTraceAttrs(server string, req *http.Request, opts Req
 	}
 
 	protoName, protoVersion := netProtocol(req.Proto)
-	if protoName != "" && protoName != "http" {
+	if includeProtocolName(protoName, protoVersion) {
 		count++
 	}
 	if protoVersion != "" {
@@ -213,7 +229,7 @@ func (n HTTPServer) RequestTraceAttrs(server string, req *http.Request, opts Req
 		}
 	}
 
-	if protoName != "" && protoName != "http" {
+	if includeProtocolName(protoName, protoVersion) {
 		attrs = append(attrs, semconv.NetworkProtocolName(protoName))
 	}
 	if protoVersion != "" {
@@ -277,10 +293,10 @@ func (n HTTPServer) RecordMetrics(ctx context.Context, md ServerMetricData) {
 	o := metric.WithAttributeSet(attribute.NewSet(attributes...))
 	recordOpts := metricRecordOptionPool.Get().(*[]metric.RecordOption)
 	*recordOpts = append(*recordOpts, o)
-	if md.RequestSize >= 0 {
+	if md.RequestSize >= 0 && n.recordRequestSize {
 		n.requestBodySizeHistogram.Inst().Record(ctx, md.RequestSize, *recordOpts...)
 	}
-	if md.ResponseSize >= 0 {
+	if md.ResponseSize >= 0 && n.recordResponseSize {
 		n.responseBodySizeHistogram.Inst().Record(ctx, md.ResponseSize, *recordOpts...)
 	}
 	n.requestDurationHistogram.Inst().Record(ctx, durationToSeconds(md.RequestDuration), *recordOpts...)
@@ -292,12 +308,8 @@ func (n HTTPServer) RecordMetrics(ctx context.Context, md ServerMetricData) {
 // OpenTelemetry HTTP semantic conventions.
 // It returns "{method} {route}" when the request has a pattern,
 // or just "{method}" when no route is available.
-// Non-standard HTTP methods are replaced by "HTTP".
 func (HTTPServer) SpanName(r *http.Request) string {
-	method := strings.ToUpper(r.Method)
-	if _, ok := methodLookup[method]; !ok {
-		method = "HTTP"
-	}
+	method := httpMethodSpanName(r.Method)
 
 	route := httpRoute(r.Pattern)
 	if route != "" {
@@ -391,7 +403,7 @@ func (n HTTPServer) MetricAttributes(server string, req *http.Request, statusCod
 		}
 	}
 	protoName, protoVersion := netProtocol(req.Proto)
-	if protoName != "" {
+	if includeProtocolName(protoName, protoVersion) {
 		num++
 	}
 	if protoVersion != "" {
@@ -419,7 +431,7 @@ func (n HTTPServer) MetricAttributes(server string, req *http.Request, statusCod
 	if hostPort > 0 {
 		attributes = append(attributes, semconv.ServerPort(hostPort))
 	}
-	if protoName != "" {
+	if includeProtocolName(protoName, protoVersion) {
 		attributes = append(attributes, semconv.NetworkProtocolName(protoName))
 	}
 	if protoVersion != "" {

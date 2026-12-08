@@ -571,7 +571,7 @@ func TestNewSDKDiagnosticLogger(t *testing.T) {
 			var output bytes.Buffer
 			var installedLogger logr.Logger
 
-			sdk, err := newSDKWithDiagnosticWriter(
+			sdk, err := newSDK(
 				&output,
 				func(logger logr.Logger) {
 					installedLogger = logger
@@ -707,6 +707,34 @@ func TestNewSDKWithEnvVar(t *testing.T) {
 	_, err = NewSDK(cfg...)
 	require.ErrorContains(t, err,
 		"OTEL_EXPERIMENTAL_CONFIG_FILE is no longer supported, use OTEL_CONFIG_FILE instead")
+}
+
+func TestNewSDKWithEnvVarDoesNotModifyOptions(t *testing.T) {
+	t.Setenv(envVarConfigFile, filepath.Join("testdata", "valid_empty.yaml"))
+
+	opts := make([]ConfigurationOption, 1, 2)
+	opts[0] = WithContext(t.Context())
+	full := opts[:2]
+
+	sdk, err := NewSDK(opts...)
+	require.NoError(t, err)
+	assert.Nil(t, full[1])
+	require.NoError(t, sdk.Shutdown(t.Context()))
+}
+
+func TestCreateSDKIgnoresEnvVar(t *testing.T) {
+	t.Setenv(envVarConfigFile, filepath.Join("testdata", "file_missing.yaml"))
+	t.Setenv(envVarConfigFileDeprecated, filepath.Join("testdata", "file_missing.yaml"))
+
+	sdk, err := CreateSDK(
+		WithContext(t.Context()),
+		WithOpenTelemetryConfiguration(OpenTelemetryConfiguration{
+			MeterProvider: &MeterProvider{},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sdk.Shutdown(t.Context())) })
+	assert.IsType(t, &sdkmetric.MeterProvider{}, sdk.MeterProvider())
 }
 
 func newV10OpenTelemetryConfig(material testtls.Material) *OpenTelemetryConfiguration {
@@ -1777,6 +1805,27 @@ func TestCreateHeadersConfig(t *testing.T) {
 			headersMap, err := createHeadersConfig(tt.headers, tt.headersList)
 			require.ErrorIs(t, err, tt.wantErr)
 			require.Equal(t, tt.wantHeaders, headersMap)
+		})
+	}
+}
+
+func TestCreateHeadersConfigErrorOmitsValues(t *testing.T) {
+	// Header values usually hold credentials, and the returned error is
+	// commonly logged.
+	for _, headersList := range []string{
+		"Authorization=Bearer s3cr3t",
+		"api-key=ok,Authorization=Basic s3cr3t",
+		"s3cr3t",
+		// A ':' instead of '=' puts the credential before the '='.
+		"Authorization: Basic s3cr3t==",
+		// An unescaped ',' in a value makes part of it look like a key.
+		"api-key=prefix,s3cr3t=bad value",
+	} {
+		t.Run(headersList, func(t *testing.T) {
+			_, err := createHeadersConfig(nil, &headersList)
+			require.ErrorIs(t, err, newErrInvalid("invalid headers_list"))
+			assert.EqualError(t, err, "invalid config: invalid headers_list")
+			assert.NotContains(t, err.Error(), "s3cr3t")
 		})
 	}
 }
